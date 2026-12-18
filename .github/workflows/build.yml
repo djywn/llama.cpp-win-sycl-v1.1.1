@@ -17,8 +17,8 @@ jobs:
     env:
       WINDOWS_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe
       WINDOWS_ONEDNN_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/8f905666-c85c-43fb-9bd0-2618c7ecd33b/intel-onednn-2026.1.0.622_offline.exe
-      WINDOWS_DPCPP_MKL: intel.oneapi.win.cpp-dpcpp-common:intel.oneapi.win.mkl.devel:intel.oneapi.win.tbb.devel:intel.oneapi.win.dnnl
-      WINDOWS_DNNL: intel.oneapi.win.dnnl:intel.oneapi.win.dnnl.devel
+      WINDOWS_DPCPP_MKL: intel.oneapi.win.cpp-dpcpp-common:intel.oneapi.win.mkl.devel:intel.oneapi.win.tbb.devel
+      WINDOWS_DNNL: intel.oneapi.win.dnnl
       LEVEL_ZERO_SDK_URL: https://github.com/oneapi-src/level-zero/releases/download/v1.34.0/level-zero-win-sdk-1.34.0.zip
       ONEAPI_ROOT: "C:/Program Files (x86)/Intel/oneAPI"
 
@@ -38,7 +38,7 @@ jobs:
         shell: cmd
         run: |
           echo "==== Installing DLE (compiler + MKL + TBB) ===="
-          scripts\install-oneapi.bat %WINDOWS_DLE_URL% %WINDOWS_DPCPP_MKL%
+          call scripts\install-oneapi.bat %WINDOWS_DLE_URL% %WINDOWS_DPCPP_MKL%
           if errorlevel 1 (
             echo DLE_INSTALL_FAILED
             exit /b 1
@@ -50,8 +50,8 @@ jobs:
         working-directory: llama.cpp
         shell: cmd
         run: |
-          echo "==== Installing oneDNN (no component filter) ===="
-          scripts\install-oneapi.bat %WINDOWS_ONEDNN_URL%
+          echo "==== Installing oneDNN (no component filter = full package) ===="
+          call scripts\install-oneapi.bat %WINDOWS_ONEDNN_URL%
           if errorlevel 1 (
             echo ONEDNN_INSTALL_FAILED
             exit /b 1
@@ -81,22 +81,21 @@ jobs:
             Select-Object -First 20 FullName, Length
 
           $cfg = Get-ChildItem -Path "C:/Program Files (x86)/Intel/oneAPI" -Recurse -Filter "dnnl-config.cmake" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $cfg) {
-            Write-Host "dnnl-config.cmake not found under oneAPI"
-            $dll = Get-ChildItem -Path "C:/Program Files (x86)/Intel/oneAPI" -Recurse -Filter "dnnl.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($dll) {
-              Write-Host "Found dnnl.dll at: $($dll.FullName) (runtime only, no cmake config)"
-              Get-ChildItem $dll.Directory.FullName | Format-Table Name
-            }
-            Write-Host "::warning::oneDNN cmake config missing - will fall back to GGML_SYCL_DNN=OFF"
-            "HAVE_DNNL_CMAKE=0" | Out-File -FilePath $env:GITHUB_ENV -Append
-          } else {
+          if ($cfg) {
             $dnnlDir = $cfg.Directory.FullName
             $dnnlRoot = (Resolve-Path (Join-Path $dnnlDir "../../..")).Path
             Write-Host "Found dnnl-config.cmake at: $dnnlDir"
+            Write-Host "DNNLROOT = $dnnlRoot"
             "DNNL_DIR=$dnnlDir" | Out-File -FilePath $env:GITHUB_ENV -Append
             "DNNLROOT=$dnnlRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
-            "HAVE_DNNL_CMAKE=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+            $prefix = "$dnnlRoot;${env:CMAKE_PREFIX_PATH}"
+            "CMAKE_PREFIX_PATH=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Append
+            Write-Host "CMAKE_PREFIX_PATH = $prefix"
+            Get-ChildItem $dnnlRoot | Format-Table Name, Mode
+          } else {
+            Write-Host "::warning::dnnl-config.cmake not found - GGML_SYCL_DNN will rely on setvars.bat CMAKE_PREFIX_PATH"
+            Get-ChildItem "C:/Program Files (x86)/Intel/oneAPI" -Recurse -Depth 4 -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -like "*dnnl*" } | Select-Object -First 30 FullName
           }
 
       - name: Show toolchain
@@ -116,16 +115,9 @@ jobs:
         run: |
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
 
-          echo HAVE_DNNL_CMAKE=%HAVE_DNNL_CMAKE%
           echo DNNL_DIR=%DNNL_DIR%
           echo DNNLROOT=%DNNLROOT%
-
-          if "%HAVE_DNNL_CMAKE%"=="1" (
-            set "DNN_OPT=-DGGML_SYCL_DNN=ON -DDNNL_DIR=%DNNL_DIR%"
-          ) else (
-            echo WARNING: oneDNN cmake config missing, building with GGML_SYCL_DNN=OFF
-            set "DNN_OPT=-DGGML_SYCL_DNN=OFF"
-          )
+          echo CMAKE_PREFIX_PATH=%CMAKE_PREFIX_PATH%
 
           cmake -G "Ninja" -B build ^
             -DCMAKE_C_COMPILER=cl ^
@@ -135,7 +127,7 @@ jobs:
             -DGGML_SYCL_F16=ON ^
             -DGGML_SYCL_DEVICE_ARCH=arl-h ^
             -DGGML_SYCL_SUPPORT_XMX=ON ^
-            %DNN_OPT% ^
+            -DGGML_SYCL_DNN=ON ^
             -DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON ^
             -DGGML_SYCL_GRAPH=ON ^
             -DGGML_NATIVE=OFF ^
