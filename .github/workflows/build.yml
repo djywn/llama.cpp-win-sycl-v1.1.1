@@ -1,0 +1,304 @@
+name: llama.cpp v1.1.1 Windows SYCL (FP16 + AOT arl-h)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-win-sycl:
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      WINDOWS_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe
+      WINDOWS_ONEDNN_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/8f905666-c85c-43fb-9bd0-2618c7ecd33b/intel-onednn-2026.1.0.622_offline.exe
+      WINDOWS_DPCPP_MKL: intel.oneapi.win.cpp-dpcpp-common:intel.oneapi.win.mkl.devel:intel.oneapi.win.tbb.devel
+      WINDOWS_DNNL: intel.oneapi.win.dnnl
+      LEVEL_ZERO_SDK_URL: https://github.com/oneapi-src/level-zero/releases/download/v1.34.0/level-zero-win-sdk-1.34.0.zip
+      ONEAPI_ROOT: "C:/Program Files (x86)/Intel/oneAPI"
+
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Checkout llama.cpp v1.1.1
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: v1.1.1
+          path: llama.cpp
+
+      - name: Install oneAPI Deep Learning Essentials + oneDNN
+        working-directory: llama.cpp
+        shell: cmd
+        run: |
+          scripts\install-oneapi.bat %WINDOWS_DLE_URL% %WINDOWS_DPCPP_MKL%
+          if errorlevel 1 exit /b 1
+          scripts\install-oneapi.bat %WINDOWS_ONEDNN_URL% %WINDOWS_DNNL%
+          if errorlevel 1 exit /b 1
+
+      - name: Install Level Zero SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "${{ env.LEVEL_ZERO_SDK_URL }}" -OutFile "level-zero-win-sdk.zip"
+          Expand-Archive -Path "level-zero-win-sdk.zip" -DestinationPath "C:/level-zero-sdk" -Force
+          "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Show toolchain
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          where icx
+          where cl
+          where cmake
+          where ninja
+          icx --version
+          sycl-ls || echo "sycl-ls failed (no GPU on runner is OK)"
+
+      - name: Configure & Build (Release, FP16, AOT arl-h)
+        working-directory: llama.cpp
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+
+          cmake -G "Ninja" -B build ^
+            -DCMAKE_C_COMPILER=cl ^
+            -DCMAKE_CXX_COMPILER=icx ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_SYCL=ON ^
+            -DGGML_SYCL_F16=ON ^
+            -DGGML_SYCL_DEVICE_ARCH=arl-h ^
+            -DGGML_SYCL_SUPPORT_XMX=ON ^
+            -DGGML_SYCL_DNN=ON ^
+            -DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON ^
+            -DGGML_SYCL_GRAPH=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_SSE42=ON ^
+            -DGGML_AVX=ON ^
+            -DGGML_AVX2=ON ^
+            -DGGML_F16C=ON ^
+            -DGGML_FMA=ON ^
+            -DGGML_BMI2=ON ^
+            -DGGML_AVX_VNNI=ON ^
+            -DBUILD_SHARED_LIBS=ON ^
+            -DLLAMA_BUILD_TESTS=ON ^
+            -DLLAMA_BUILD_EXAMPLES=ON ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DLLAMA_CURL=OFF
+
+          if errorlevel 1 (
+            echo CONFIGURE_FAILED
+            exit /b 1
+          )
+
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS%
+          if errorlevel 1 (
+            echo BUILD_FAILED
+            exit /b 1
+          )
+
+      - name: Verify build outputs
+        working-directory: llama.cpp
+        run: |
+          set -e
+          echo "==== build/bin ===="
+          ls -la build/bin/
+          for f in llama-cli.exe llama-completion.exe llama-bench.exe llama-server.exe \
+                   llama-ls-sycl-device.exe llama-quantize.exe llama-perplexity.exe \
+                   test-backend-ops.exe; do
+            if [ -f "build/bin/$f" ]; then
+              sz=$(stat -c%s "build/bin/$f")
+              echo "OK  $f ($sz bytes)"
+            else
+              echo "MISSING $f"
+              exit 1
+            fi
+          done
+          # PE header check
+          python - <<'PY'
+          import pathlib
+          for name in ["llama-cli.exe","llama-server.exe","llama-bench.exe","ggml-sycl.dll","llama.dll"]:
+              p = pathlib.Path("build/bin")/name
+              data = p.read_bytes()[:2]
+              assert data == b"MZ", f"{name} is not a PE executable: {data!r}"
+              print(f"PE OK {name}")
+          PY
+          # Confirm SYCL backend library present
+          ls build/bin/ggml-sycl.dll
+          ls build/bin/*.dll | head -30
+
+      - name: Smoke test - version / devices / help
+        working-directory: llama.cpp
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          echo ==== llama-cli --version ====
+          build\bin\llama-cli.exe --version
+          if errorlevel 1 exit /b 1
+
+          echo ==== llama-ls-sycl-device ====
+          build\bin\llama-ls-sycl-device.exe
+          echo "llama-ls-sycl-device exit=%ERRORLEVEL% (0 devices is OK on CI runner)"
+
+          echo ==== llama-bench --help ====
+          build\bin\llama-bench.exe --help
+          if errorlevel 1 exit /b 1
+
+      - name: Smoke test - CPU inference (tiny GGUF)
+        working-directory: llama.cpp
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+
+          curl -L --retry 5 --retry-delay 5 -o test-model.gguf ^
+            "https://huggingface.co/mradermacher/llama2.c-stories15M-GGUF/resolve/main/llama2.c-stories15M.Q4_K_S.gguf"
+          if errorlevel 1 exit /b 1
+
+          dir test-model.gguf
+
+          echo ==== llama-cli CPU inference ====
+          build\bin\llama-cli.exe -m test-model.gguf -p "Once upon a time" -n 32 -no-cnv --seed 42 -ngl 0 --temp 0
+          if errorlevel 1 (
+            echo INFERENCE_FAILED
+            exit /b 1
+          )
+
+          echo ==== llama-cli SYCL attempt (may skip if no GPU) ====
+          build\bin\llama-cli.exe -m test-model.gguf -p "Once upon a time" -n 16 -no-cnv --seed 42 -ngl 99 --temp 0 || echo "SYCL path unavailable on runner (expected)"
+
+          echo INFERENCE_OK
+
+      - name: Unit test - test-backend-ops (CPU)
+        working-directory: llama.cpp
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          build\bin\test-backend-ops.exe -b CPU
+          if errorlevel 1 (
+            echo BACKEND_OPS_FAILED
+            exit /b 1
+          )
+
+      - name: Unit test - test-backend-ops (SYCL, non-blocking)
+        working-directory: llama.cpp
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          build\bin\test-backend-ops.exe -b SYCL0 || echo "SYCL backend-ops skipped/failed (no Intel GPU on runner)"
+
+      - name: Package binaries + oneAPI runtime DLLs
+        working-directory: llama.cpp
+        shell: bash
+        run: |
+          set -e
+          BIN=build/bin
+          ROOT="${{ env.ONEAPI_ROOT }}"
+
+          copy_dll() {
+            src="$1"
+            if [ -f "$src" ]; then
+              cp "$src" "$BIN/"
+              echo "copied: $src"
+            else
+              echo "WARN not found: $src"
+            fi
+          }
+
+          # oneMKL
+          copy_dll "$ROOT/mkl/latest/bin/mkl_sycl_blas.6.dll"
+          copy_dll "$ROOT/mkl/latest/bin/mkl_core.3.dll"
+          copy_dll "$ROOT/mkl/latest/bin/mkl_def.3.dll"
+          copy_dll "$ROOT/mkl/latest/bin/mkl_avx2.3.dll"
+          copy_dll "$ROOT/mkl/latest/bin/mkl_tbb_thread.3.dll"
+          copy_dll "$ROOT/mkl/latest/bin/mkl_intel_thread.3.dll"
+          copy_dll "$ROOT/mkl/latest/bin/libimalloc.dll"
+
+          # Unified Runtime / Level Zero
+          copy_dll "$ROOT/compiler/latest/bin/ur_adapter_level_zero.dll"
+          copy_dll "$ROOT/compiler/latest/bin/ur_adapter_level_zero_v2.dll"
+          copy_dll "$ROOT/compiler/latest/bin/ur_loader_shared.dll"
+          copy_dll "$ROOT/compiler/latest/bin/ur_win_proxy_loader.dll"
+
+          ZE_LOADER_DLL=$(find "$ROOT" "C:/level-zero-sdk" -iname 'ze_loader.dll' -print -quit 2>/dev/null || true)
+          if [ -n "$ZE_LOADER_DLL" ]; then
+            echo "Using Level Zero loader: $ZE_LOADER_DLL"
+            cp "$ZE_LOADER_DLL" "$BIN/"
+          else
+            echo "WARN ze_loader.dll not found"
+          fi
+
+          # SYCL runtime
+          copy_dll "$ROOT/compiler/latest/bin/sycl9.dll"
+          copy_dll "$ROOT/compiler/latest/bin/sycl8.dll"
+          copy_dll "$ROOT/compiler/latest/bin/sycl7.dll"
+          copy_dll "$ROOT/compiler/latest/bin/svml_dispmd.dll"
+          copy_dll "$ROOT/compiler/latest/bin/libmmd.dll"
+          copy_dll "$ROOT/compiler/latest/bin/libiomp5md.dll"
+          cp "$ROOT/compiler/latest/bin/sycl-ls.exe" "$BIN/" 2>/dev/null || true
+
+          # oneDNN / TBB / UMF / TCM
+          copy_dll "$ROOT/dnnl/latest/bin/dnnl.dll"
+          copy_dll "$ROOT/tbb/latest/bin/tbb12.dll"
+          copy_dll "$ROOT/tcm/latest/bin/tcm.dll"
+          copy_dll "$ROOT/tcm/latest/bin/libhwloc-15.dll"
+          copy_dll "$ROOT/umf/latest/bin/umf.dll"
+
+          echo "==== final bin listing ===="
+          ls -la "$BIN"
+
+          # Write a short readme into the package
+          cat > "$BIN/README-Windows-SYCL.txt" <<'EOF'
+          llama.cpp v1.1.1 - Windows x64 SYCL backend
+          ===========================================
+
+          Build options (max speed for Intel Core Ultra 225H / Arrow Lake-H):
+            - GGML_SYCL=ON
+            - GGML_SYCL_F16=ON              (FP16 math, recommended)
+            - GGML_SYCL_DEVICE_ARCH=arl-h   (AOT for Arrow Lake-H iGPU)
+            - GGML_SYCL_SUPPORT_XMX=ON      (XMX/DPAS)
+            - GGML_SYCL_DNN=ON              (oneDNN flash-attention)
+            - GGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON
+            - GGML_SYCL_GRAPH=ON
+            - Release + AVX2/F16C/FMA/AVX-VNNI for the CPU side
+
+          Requirements on the target PC:
+            1. Windows 10/11 x64
+            2. Intel graphics driver (Arc / built-in Arc) - install/update from Intel
+            3. No need to install oneAPI: runtime DLLs are included here.
+
+          Quick start (first device = your iGPU):
+            llama-ls-sycl-device.exe
+            llama-cli.exe -m model.gguf -p "Hello" -n 128 -ngl 99 --seed 42
+
+          Useful flags:
+            -ngl 99                offload all layers to the GPU
+            --flash-attn on        enable flash-attention (saves VRAM)
+            --cache-type-k q8_0 --cache-type-v q8_0
+            -c 8192                smaller context if VRAM is tight (iGPU shares system RAM)
+
+          Environment variables (optional):
+            ONEAPI_DEVICE_SELECTOR=level_zero:0    pick GPU 0
+            ZES_ENABLE_SYSMAN=1                    better free-VRAM reporting
+            GGML_SYCL_ENABLE_FLASH_ATTN=1          default on
+
+          Note: 225H iGPU shares system memory - leave enough RAM for the model.
+          EOF
+
+          OUT=llama-v1.1.1-bin-win-sycl-x64-fp16-arl-h.zip
+          rm -f "$OUT"
+          7z a -snl "$OUT" "./build/bin/*"
+          ls -la "$OUT"
+          echo "PACKAGE=$OUT" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-v1.1.1-win-sycl-fp16-arl-h
+          path: llama.cpp/llama-v1.1.1-bin-win-sycl-x64-fp16-arl-h.zip
+          if-no-files-found: error
