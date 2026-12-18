@@ -122,6 +122,7 @@ jobs:
           cmake -G "Ninja" -B build ^
             -DCMAKE_C_COMPILER=cl ^
             -DCMAKE_CXX_COMPILER=icx ^
+            -DCMAKE_CXX_FLAGS="-mavxvnni -mbmi2" ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DGGML_SYCL=ON ^
             -DGGML_SYCL_F16=ON ^
