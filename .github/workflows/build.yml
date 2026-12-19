@@ -70,6 +70,26 @@ jobs:
           Expand-Archive -Path "level-zero-win-sdk.zip" -DestinationPath "C:/level-zero-sdk" -Force
           "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Build ze_loader.dll from source
+        shell: pwsh
+        run: |
+          # The Level Zero SDK zip ships only ze_loader.lib (import library).
+          # ze_loader.dll normally comes with the Intel GPU driver; CI has no GPU
+          # driver and ggml-sycl.dll hard-links ze_loader.dll, so build the
+          # loader from the official source (MIT, lightweight).
+          git clone --depth 1 --branch v1.34.0 https://github.com/oneapi-src/level-zero.git level-zero-src
+          cmake -S level-zero-src -B level-zero-src/build -DCMAKE_BUILD_TYPE=Release -DBUILD_L0_LOADER_TESTS=OFF
+          if ($LASTEXITCODE -ne 0) { Write-Host "LEVEL_ZERO_CMAKE_FAILED"; exit 1 }
+          cmake --build level-zero-src/build --config Release -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { Write-Host "LEVEL_ZERO_BUILD_FAILED"; exit 1 }
+
+          New-Item -ItemType Directory -Force -Path "C:/ze-loader-bin" | Out-Null
+          $dll = Get-ChildItem -Path "level-zero-src/build" -Recurse -Filter "ze_loader.dll" | Select-Object -First 1
+          if (-not $dll) { Write-Host "::error::ze_loader.dll not produced by level-zero build"; exit 1 }
+          Copy-Item $dll.FullName "C:/ze-loader-bin/ze_loader.dll" -Force
+          Write-Host "ze_loader.dll built at: $($dll.FullName)"
+          Get-Item "C:/ze-loader-bin/ze_loader.dll" | Format-List Name, Length, FullName
+
       - name: Locate oneDNN cmake config
         shell: pwsh
         run: |
@@ -195,34 +215,50 @@ jobs:
           BIN=build/bin
           ROOT="${{ env.ONEAPI_ROOT }}"
 
-          echo "==== copy ALL runtime DLLs from oneAPI component bins ===="
-          for d in "$ROOT"/*/latest/bin "$ROOT"/compiler/*/bin "$ROOT"/dnnl/*/bin; do
-            if [ -d "$d" ]; then
-              find "$d" -maxdepth 1 -iname '*.dll' -exec cp -n {} "$BIN/" \; 2>/dev/null || true
+          copy_dll() {
+            src="$1"
+            if [ -f "$src" ]; then
+              cp -n "$src" "$BIN/"
+              echo "copied: $src"
             fi
+          }
+
+          echo "==== copy core runtime DLLs (curated, no JIT/OpenCL/MPI noise) ===="
+          for d in "$ROOT"/mkl/latest/bin "$ROOT"/compiler/latest/bin "$ROOT"/dnnl/latest/bin \
+                   "$ROOT"/tbb/latest/bin "$ROOT"/tcm/latest/bin "$ROOT"/umf/latest/bin; do
+            [ -d "$d" ] || continue
+            for f in "$d"/*.dll; do
+              [ -f "$f" ] || continue
+              base=$(basename "$f")
+              # skip JIT/OpenCL compiler stack (AOT kernels are already in ggml-sycl.dll),
+              # debug builds, and MKL MPI/parallel transport variants we never call
+              case "$base" in
+                common_clang*|clangFEWrapper*|igc*|iga64*|igdfcl*|intelocl*|OpenCL.dll) continue ;;
+                dnnld.dll|*_db.dll|sycl-ls*) continue ;;
+                mkl_blacs*|mkl_cdft*|mkl_sycl_lapack*|mkl_sycl_sparse*|mkl_sycl_vm*|mkl_sycl_rng*|mkl_sycl_data_fitting*|mkl_sycl_dft*) continue ;;
+                sycl[0-9]*.dll) copy_dll "$f" ;;   # keep sycl9 etc.
+                *) copy_dll "$f" ;;
+              esac
+            done
           done
           cp -n "$ROOT"/compiler/latest/bin/sycl-ls.exe "$BIN/" 2>/dev/null || true
 
           echo "==== copy MSVC CRT ===="
           for crt in "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Redist/MSVC"/*/x64/*.CRT/*.dll \
                      "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Redist/MSVC"/*/x64/*.OpenMP/*.dll; do
-            [ -f "$crt" ] && cp -n "$crt" "$BIN/" && echo "copied CRT: $crt"
+            [ -f "$crt" ] && cp -n "$crt" "$BIN/" && echo "copied CRT: $(basename "$crt")"
           done
 
-          echo "==== copy ze_loader.dll if present anywhere ===="
-          for cand in \
-              "$ROOT"/compiler/latest/bin/ze_loader.dll \
-              "$ROOT"/compiler/latest/lib/ze_loader.dll \
-              "/c/level-zero-sdk/bin/ze_loader.dll" \
-              "/c/Windows/System32/ze_loader.dll"; do
-            if [ -f "$cand" ]; then
-              cp -n "$cand" "$BIN/"
-              echo "copied ze_loader: $cand"
-            fi
-          done
-          find "$ROOT" /c/level-zero-sdk -iname 'ze_loader.dll' 2>/dev/null | head -5 || true
+          echo "==== copy ze_loader.dll (built from level-zero source) ===="
+          if [ -f "/c/ze-loader-bin/ze_loader.dll" ]; then
+            cp -n /c/ze-loader-bin/ze_loader.dll "$BIN/"
+            echo "copied ze_loader.dll from C:/ze-loader-bin"
+          else
+            echo "ERROR: ze_loader.dll not found at C:/ze-loader-bin"
+            exit 1
+          fi
 
-          echo "==== PE import scan: find missing DLL dependencies ===="
+          echo "==== PE import scan: verify no hard dependency is missing ===="
           python - <<'PY'
           import struct, os, pathlib
           bin_dir = pathlib.Path("build/bin")
@@ -231,6 +267,10 @@ jobs:
               pathlib.Path(os.environ.get("WINDIR", r"C:\Windows")) / "SysWOW64",
               bin_dir,
           ]
+          # API Sets are virtual DLLs resolved by the OS loader (ucrtbase etc.);
+          # MPI libs are never loaded by llama binaries.
+          IGNORE_PREFIX = ("api-ms-win-",)
+          IGNORE_NAMES = {"impi.dll", "msmpi.dll", "msmpi-debug.dll"}
 
           def read_imports(path):
               try:
@@ -239,103 +279,17 @@ jobs:
                   return []
               if data[:2] != b"MZ":
                   return []
-              e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
-              if data[e_lfanew:e_lfanew+4] != b"PE\0\0":
-                  return []
-              num_sections, size_opt = struct.unpack_from("<H", data, e_lfanew+6)[0], struct.unpack_from("<H", data, e_lfanew+20)[0]
-              opt_off = e_lfanew + 24
-              magic = struct.unpack_from("<H", data, opt_off)[0]
-              dd_off = opt_off + (112 if magic == 0x20B else 96)
-              import_rva = struct.unpack_from("<I", data, dd_off + 8)[0]
-              if import_rva == 0:
-                  return []
-              sec_off = opt_off + size_opt
-              sections = []
-              for i in range(num_sections):
-                  va, vs = struct.unpack_from("<II", data, sec_off + i*40 + 12)
-                  rawptr, rawsz = struct.unpack_from("<II", data, sec_off + i*40 + 20)
-                  sections.append((va, max(vs, rawsz), rawptr))
-              def rva2off(rva):
-                  for va, sz, rawptr in sections:
-                      if va <= rva < va + sz:
-                          return rawptr + (rva - va)
-                  return None
-              off = rva2off(import_rva)
-              names = []
-              if off is None:
-                  return []
-              while True:
-                  desc = data[off:off+20]
-                  if len(desc) < 20:
-                      break
-                  orig, _, _, name_rva, _ = struct.unpack_from("<IIIII", desc)
-                  if orig == 0 and name_rva == 0:
-                      break
-                  noff = rva2off(name_rva)
-                  if noff is not None:
-                      end = data.find(b"\0", noff)
-                      names.append(data[noff:end].decode("ascii", "replace"))
-                  off += 20
-              return names
-
-          all_imports = {}
-          for p in sorted(bin_dir.iterdir()):
-              if p.suffix.lower() not in (".exe", ".dll"):
-                  continue
-              imps = read_imports(p)
-              if imps:
-                  all_imports[p.name] = imps
-
-          # transitive resolution
-          have = {p.name.lower() for p in bin_dir.iterdir()}
-          missing = {}
-          stack = list(all_imports.items())
-          seen = set()
-          while stack:
-              parent, imps = stack.pop()
-              for dep in imps:
-                  dl = dep.lower()
-                  if dl in have:
-                      continue
-                  found = any((d / dep).exists() for d in system_dirs)
-                  if found:
-                      continue
-                  missing.setdefault(dep, set()).add(parent)
-                  if dl not in seen:
-                      seen.add(dl)
-
-          print("==== IMPORT SUMMARY ====")
-          for parent, imps in sorted(all_imports.items()):
-              if parent.lower() in ("llama-cli.exe", "llama-server.exe", "llama-bench.exe",
-                                    "ggml-sycl.dll", "llama.dll", "llama-cli-impl.dll",
-                                    "test-backend-ops.exe"):
-                  print(f"  {parent}: {', '.join(imps)}")
-          if missing:
-              print("==== MISSING DLL DEPENDENCIES ====")
-              for dep, parents in sorted(missing.items()):
-                  print(f"  MISSING {dep}  <- required by: {', '.join(sorted(parents)[:6])}")
-          else:
-              print("==== NO MISSING DLL DEPENDENCIES (from static import tables) ====")
-          PY
-
-          echo "==== try to fetch any missing DLL from oneAPI tree ===="
-          python - <<'PY' > /tmp/missing.txt || true
-          # re-emit missing names for the shell to pick up (cheap re-scan)
-          import struct, os, pathlib
-          bin_dir = pathlib.Path("build/bin")
-          system_dirs = [pathlib.Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32", bin_dir]
-          def read_imports(path):
-              data = path.read_bytes()
-              if data[:2] != b"MZ": return []
               e = struct.unpack_from("<I", data, 0x3C)[0]
-              if data[e:e+4] != b"PE\0\0": return []
+              if data[e:e+4] != b"PE\0\0":
+                  return []
               num_sections = struct.unpack_from("<H", data, e+6)[0]
               size_opt = struct.unpack_from("<H", data, e+20)[0]
               opt = e + 24
               magic = struct.unpack_from("<H", data, opt)[0]
               dd = opt + (112 if magic == 0x20B else 96)
               import_rva = struct.unpack_from("<I", data, dd+8)[0]
-              if not import_rva: return []
+              if not import_rva:
+                  return []
               sec = opt + size_opt
               sections = []
               for i in range(num_sections):
@@ -344,50 +298,90 @@ jobs:
                   sections.append((va, max(vs, rawsz), rawptr))
               def r2o(rva):
                   for va, sz, rp in sections:
-                      if va <= rva < va+sz: return rp + (rva-va)
+                      if va <= rva < va+sz:
+                          return rp + (rva-va)
                   return None
               off = r2o(import_rva)
               names = []
-              if off is None: return []
+              if off is None:
+                  return []
               while True:
                   desc = data[off:off+20]
-                  if len(desc) < 20: break
+                  if len(desc) < 20:
+                      break
                   o, _, _, nr, _ = struct.unpack_from("<IIIII", desc)
-                  if o == 0 and nr == 0: break
+                  if o == 0 and nr == 0:
+                      break
                   no = r2o(nr)
                   if no is not None:
-                      names.append(data[no:data.find(b"\0", no)].decode("ascii","replace"))
+                      names.append(data[no:data.find(b"\0", no)].decode("ascii", "replace"))
                   off += 20
               return names
+
           have = {p.name.lower() for p in bin_dir.iterdir()}
-          missing = set()
-          for p in bin_dir.iterdir():
-              if p.suffix.lower() not in (".exe",".dll"): continue
+          missing = {}
+          for p in sorted(bin_dir.iterdir()):
+              if p.suffix.lower() not in (".exe", ".dll"):
+                  continue
               for dep in read_imports(p):
                   dl = dep.lower()
-                  if dl in have: continue
-                  if any((d/dep).exists() for d in system_dirs): continue
-                  missing.add(dep)
-          for m in sorted(missing):
-              print(m)
+                  if dl in have:
+                      continue
+                  if any(dep.lower().startswith(x) for x in IGNORE_PREFIX):
+                      continue
+                  if dl in IGNORE_NAMES:
+                      continue
+                  if any((d / dep).exists() for d in system_dirs):
+                      continue
+                  missing.setdefault(dep, set()).add(p.name)
+
+          if missing:
+              print("==== MISSING DLL DEPENDENCIES (real) ====")
+              for dep, parents in sorted(missing.items()):
+                  print(f"  MISSING {dep}  <- required by: {', '.join(sorted(parents)[:6])}")
+              # try auto-fetch from oneAPI / VS trees before failing
+              import shutil
+              search_roots = [
+                  pathlib.Path(r"C:/Program Files (x86)/Intel/oneAPI"),
+                  pathlib.Path(r"C:/ze-loader-bin"),
+                  pathlib.Path(r"C:/level-zero-sdk"),
+                  pathlib.Path(r"C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Redist/MSVC"),
+              ]
+              still = {}
+              for dep, parents in sorted(missing.items()):
+                  found = None
+                  for root in search_roots:
+                      if not root.exists():
+                          continue
+                      for hit in root.rglob(dep):
+                          found = hit
+                          break
+                      if found:
+                          break
+                  if found:
+                      shutil.copy(found, bin_dir / dep)
+                      print(f"  auto-fetched {dep} <- {found}")
+                  else:
+                      still[dep] = parents
+              if still:
+                  print("==== STILL MISSING AFTER AUTO-FETCH ====")
+                  for dep, parents in sorted(still.items()):
+                      print(f"  STILL MISSING {dep}  <- required by: {', '.join(sorted(parents)[:6])}")
+                  raise SystemExit(f"{len(still)} missing DLL(s): {', '.join(sorted(still))}")
+              else:
+                  print("==== all missing DLLs auto-fetched ====")
+          else:
+              print("==== OK: every hard DLL dependency resolves ====")
+
+          for key in ("ggml-sycl.dll", "llama-cli.exe", "llama-server.exe", "llama-bench.exe", "test-backend-ops.exe"):
+              p = bin_dir / key
+              if p.exists():
+                  print(f"  {key} imports: {', '.join(read_imports(p))}")
           PY
 
-          if [ -s /tmp/missing.txt ]; then
-            while read -r dep; do
-              [ -z "$dep" ] && continue
-              FOUND=$(find "$ROOT" /c/level-zero-sdk "/c/Program Files/Microsoft Visual Studio" -iname "$dep" -print -quit 2>/dev/null || true)
-              if [ -n "$FOUND" ]; then
-                cp -n "$FOUND" "$BIN/"
-                echo "fetched missing: $dep <- $FOUND"
-              else
-                echo "STILL MISSING: $dep"
-              fi
-            done < /tmp/missing.txt
-          fi
-
-          echo "==== staged bin listing (dll count) ===="
+          echo "==== staged bin listing (dll count / total size) ===="
           ls "$BIN"/*.dll | wc -l
-          ls -la "$BIN" | head -40
+          du -sh "$BIN"
 
       - name: Smoke test - version / devices / help
         working-directory: llama.cpp
