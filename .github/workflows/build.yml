@@ -195,57 +195,199 @@ jobs:
           BIN=build/bin
           ROOT="${{ env.ONEAPI_ROOT }}"
 
-          copy_dll() {
-            src="$1"
-            if [ -f "$src" ]; then
-              cp "$src" "$BIN/"
-              echo "copied: $src"
-            else
-              echo "WARN not found: $src"
+          echo "==== copy ALL runtime DLLs from oneAPI component bins ===="
+          for d in "$ROOT"/*/latest/bin "$ROOT"/compiler/*/bin "$ROOT"/dnnl/*/bin; do
+            if [ -d "$d" ]; then
+              find "$d" -maxdepth 1 -iname '*.dll' -exec cp -n {} "$BIN/" \; 2>/dev/null || true
             fi
-          }
+          done
+          cp -n "$ROOT"/compiler/latest/bin/sycl-ls.exe "$BIN/" 2>/dev/null || true
 
-          # oneMKL
-          copy_dll "$ROOT/mkl/latest/bin/mkl_sycl_blas.6.dll"
-          copy_dll "$ROOT/mkl/latest/bin/mkl_core.3.dll"
-          copy_dll "$ROOT/mkl/latest/bin/mkl_def.3.dll"
-          copy_dll "$ROOT/mkl/latest/bin/mkl_avx2.3.dll"
-          copy_dll "$ROOT/mkl/latest/bin/mkl_tbb_thread.3.dll"
-          copy_dll "$ROOT/mkl/latest/bin/mkl_intel_thread.3.dll"
-          copy_dll "$ROOT/mkl/latest/bin/libimalloc.dll"
+          echo "==== copy MSVC CRT ===="
+          for crt in "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Redist/MSVC"/*/x64/*.CRT/*.dll \
+                     "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Redist/MSVC"/*/x64/*.OpenMP/*.dll; do
+            [ -f "$crt" ] && cp -n "$crt" "$BIN/" && echo "copied CRT: $crt"
+          done
 
-          # Unified Runtime / Level Zero
-          copy_dll "$ROOT/compiler/latest/bin/ur_adapter_level_zero.dll"
-          copy_dll "$ROOT/compiler/latest/bin/ur_adapter_level_zero_v2.dll"
-          copy_dll "$ROOT/compiler/latest/bin/ur_loader_shared.dll"
-          copy_dll "$ROOT/compiler/latest/bin/ur_win_proxy_loader.dll"
+          echo "==== copy ze_loader.dll if present anywhere ===="
+          for cand in \
+              "$ROOT"/compiler/latest/bin/ze_loader.dll \
+              "$ROOT"/compiler/latest/lib/ze_loader.dll \
+              "/c/level-zero-sdk/bin/ze_loader.dll" \
+              "/c/Windows/System32/ze_loader.dll"; do
+            if [ -f "$cand" ]; then
+              cp -n "$cand" "$BIN/"
+              echo "copied ze_loader: $cand"
+            fi
+          done
+          find "$ROOT" /c/level-zero-sdk -iname 'ze_loader.dll' 2>/dev/null | head -5 || true
 
-          ZE_LOADER_DLL=$(find "$ROOT" "C:/level-zero-sdk" -iname 'ze_loader.dll' -print -quit 2>/dev/null || true)
-          if [ -n "$ZE_LOADER_DLL" ]; then
-            echo "Using Level Zero loader: $ZE_LOADER_DLL"
-            cp "$ZE_LOADER_DLL" "$BIN/"
-          else
-            echo "WARN ze_loader.dll not found"
+          echo "==== PE import scan: find missing DLL dependencies ===="
+          python - <<'PY'
+          import struct, os, pathlib
+          bin_dir = pathlib.Path("build/bin")
+          system_dirs = [
+              pathlib.Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32",
+              pathlib.Path(os.environ.get("WINDIR", r"C:\Windows")) / "SysWOW64",
+              bin_dir,
+          ]
+
+          def read_imports(path):
+              try:
+                  data = path.read_bytes()
+              except Exception:
+                  return []
+              if data[:2] != b"MZ":
+                  return []
+              e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+              if data[e_lfanew:e_lfanew+4] != b"PE\0\0":
+                  return []
+              num_sections, size_opt = struct.unpack_from("<H", data, e_lfanew+6)[0], struct.unpack_from("<H", data, e_lfanew+20)[0]
+              opt_off = e_lfanew + 24
+              magic = struct.unpack_from("<H", data, opt_off)[0]
+              dd_off = opt_off + (112 if magic == 0x20B else 96)
+              import_rva = struct.unpack_from("<I", data, dd_off + 8)[0]
+              if import_rva == 0:
+                  return []
+              sec_off = opt_off + size_opt
+              sections = []
+              for i in range(num_sections):
+                  va, vs = struct.unpack_from("<II", data, sec_off + i*40 + 12)
+                  rawptr, rawsz = struct.unpack_from("<II", data, sec_off + i*40 + 20)
+                  sections.append((va, max(vs, rawsz), rawptr))
+              def rva2off(rva):
+                  for va, sz, rawptr in sections:
+                      if va <= rva < va + sz:
+                          return rawptr + (rva - va)
+                  return None
+              off = rva2off(import_rva)
+              names = []
+              if off is None:
+                  return []
+              while True:
+                  desc = data[off:off+20]
+                  if len(desc) < 20:
+                      break
+                  orig, _, _, name_rva, _ = struct.unpack_from("<IIIII", desc)
+                  if orig == 0 and name_rva == 0:
+                      break
+                  noff = rva2off(name_rva)
+                  if noff is not None:
+                      end = data.find(b"\0", noff)
+                      names.append(data[noff:end].decode("ascii", "replace"))
+                  off += 20
+              return names
+
+          all_imports = {}
+          for p in sorted(bin_dir.iterdir()):
+              if p.suffix.lower() not in (".exe", ".dll"):
+                  continue
+              imps = read_imports(p)
+              if imps:
+                  all_imports[p.name] = imps
+
+          # transitive resolution
+          have = {p.name.lower() for p in bin_dir.iterdir()}
+          missing = {}
+          stack = list(all_imports.items())
+          seen = set()
+          while stack:
+              parent, imps = stack.pop()
+              for dep in imps:
+                  dl = dep.lower()
+                  if dl in have:
+                      continue
+                  found = any((d / dep).exists() for d in system_dirs)
+                  if found:
+                      continue
+                  missing.setdefault(dep, set()).add(parent)
+                  if dl not in seen:
+                      seen.add(dl)
+
+          print("==== IMPORT SUMMARY ====")
+          for parent, imps in sorted(all_imports.items()):
+              if parent.lower() in ("llama-cli.exe", "llama-server.exe", "llama-bench.exe",
+                                    "ggml-sycl.dll", "llama.dll", "llama-cli-impl.dll",
+                                    "test-backend-ops.exe"):
+                  print(f"  {parent}: {', '.join(imps)}")
+          if missing:
+              print("==== MISSING DLL DEPENDENCIES ====")
+              for dep, parents in sorted(missing.items()):
+                  print(f"  MISSING {dep}  <- required by: {', '.join(sorted(parents)[:6])}")
+          else:
+              print("==== NO MISSING DLL DEPENDENCIES (from static import tables) ====")
+          PY
+
+          echo "==== try to fetch any missing DLL from oneAPI tree ===="
+          python - <<'PY' > /tmp/missing.txt || true
+          # re-emit missing names for the shell to pick up (cheap re-scan)
+          import struct, os, pathlib
+          bin_dir = pathlib.Path("build/bin")
+          system_dirs = [pathlib.Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32", bin_dir]
+          def read_imports(path):
+              data = path.read_bytes()
+              if data[:2] != b"MZ": return []
+              e = struct.unpack_from("<I", data, 0x3C)[0]
+              if data[e:e+4] != b"PE\0\0": return []
+              num_sections = struct.unpack_from("<H", data, e+6)[0]
+              size_opt = struct.unpack_from("<H", data, e+20)[0]
+              opt = e + 24
+              magic = struct.unpack_from("<H", data, opt)[0]
+              dd = opt + (112 if magic == 0x20B else 96)
+              import_rva = struct.unpack_from("<I", data, dd+8)[0]
+              if not import_rva: return []
+              sec = opt + size_opt
+              sections = []
+              for i in range(num_sections):
+                  va, vs = struct.unpack_from("<II", data, sec+i*40+12)
+                  rawptr, rawsz = struct.unpack_from("<II", data, sec+i*40+20)
+                  sections.append((va, max(vs, rawsz), rawptr))
+              def r2o(rva):
+                  for va, sz, rp in sections:
+                      if va <= rva < va+sz: return rp + (rva-va)
+                  return None
+              off = r2o(import_rva)
+              names = []
+              if off is None: return []
+              while True:
+                  desc = data[off:off+20]
+                  if len(desc) < 20: break
+                  o, _, _, nr, _ = struct.unpack_from("<IIIII", desc)
+                  if o == 0 and nr == 0: break
+                  no = r2o(nr)
+                  if no is not None:
+                      names.append(data[no:data.find(b"\0", no)].decode("ascii","replace"))
+                  off += 20
+              return names
+          have = {p.name.lower() for p in bin_dir.iterdir()}
+          missing = set()
+          for p in bin_dir.iterdir():
+              if p.suffix.lower() not in (".exe",".dll"): continue
+              for dep in read_imports(p):
+                  dl = dep.lower()
+                  if dl in have: continue
+                  if any((d/dep).exists() for d in system_dirs): continue
+                  missing.add(dep)
+          for m in sorted(missing):
+              print(m)
+          PY
+
+          if [ -s /tmp/missing.txt ]; then
+            while read -r dep; do
+              [ -z "$dep" ] && continue
+              FOUND=$(find "$ROOT" /c/level-zero-sdk "/c/Program Files/Microsoft Visual Studio" -iname "$dep" -print -quit 2>/dev/null || true)
+              if [ -n "$FOUND" ]; then
+                cp -n "$FOUND" "$BIN/"
+                echo "fetched missing: $dep <- $FOUND"
+              else
+                echo "STILL MISSING: $dep"
+              fi
+            done < /tmp/missing.txt
           fi
 
-          # SYCL runtime
-          copy_dll "$ROOT/compiler/latest/bin/sycl9.dll"
-          copy_dll "$ROOT/compiler/latest/bin/sycl8.dll"
-          copy_dll "$ROOT/compiler/latest/bin/sycl7.dll"
-          copy_dll "$ROOT/compiler/latest/bin/svml_dispmd.dll"
-          copy_dll "$ROOT/compiler/latest/bin/libmmd.dll"
-          copy_dll "$ROOT/compiler/latest/bin/libiomp5md.dll"
-          cp "$ROOT/compiler/latest/bin/sycl-ls.exe" "$BIN/" 2>/dev/null || true
-
-          # oneDNN / TBB / UMF / TCM
-          copy_dll "$ROOT/dnnl/latest/bin/dnnl.dll"
-          copy_dll "$ROOT/tbb/latest/bin/tbb12.dll"
-          copy_dll "$ROOT/tcm/latest/bin/tcm.dll"
-          copy_dll "$ROOT/tcm/latest/bin/libhwloc-15.dll"
-          copy_dll "$ROOT/umf/latest/bin/umf.dll"
-
-          echo "==== staged bin listing ===="
-          ls -la "$BIN"
+          echo "==== staged bin listing (dll count) ===="
+          ls "$BIN"/*.dll | wc -l
+          ls -la "$BIN" | head -40
 
       - name: Smoke test - version / devices / help
         working-directory: llama.cpp
@@ -255,15 +397,26 @@ jobs:
           set "PATH=%CD%\build\bin;%PATH%"
           echo ==== llama-cli --version ====
           build\bin\llama-cli.exe --version
-          if errorlevel 1 exit /b 1
+          set "RC=%ERRORLEVEL%"
+          echo "llama-cli --version exit=%RC%"
+          if not "%RC%"=="0" (
+            echo LLAMA_CLI_VERSION_FAILED
+            exit /b 1
+          )
 
           echo ==== llama-ls-sycl-device ====
           build\bin\llama-ls-sycl-device.exe
-          echo "llama-ls-sycl-device exit=%ERRORLEVEL% (0 devices is OK on CI runner)"
+          set "RC=%ERRORLEVEL%"
+          echo "llama-ls-sycl-device exit=%RC% (0 devices is OK on CI runner)"
 
           echo ==== llama-bench --help ====
           build\bin\llama-bench.exe --help
-          if errorlevel 1 exit /b 1
+          set "RC=%ERRORLEVEL%"
+          echo "llama-bench --help exit=%RC%"
+          if not "%RC%"=="0" (
+            echo LLAMA_BENCH_HELP_FAILED
+            exit /b 1
+          )
 
       - name: Smoke test - CPU inference (tiny GGUF)
         working-directory: llama.cpp
@@ -280,7 +433,9 @@ jobs:
 
           echo ==== llama-cli CPU inference ====
           build\bin\llama-cli.exe -m test-model.gguf -p "Once upon a time" -n 32 -no-cnv --seed 42 -ngl 0 --temp 0
-          if errorlevel 1 (
+          set "RC=%ERRORLEVEL%"
+          echo "inference exit=%RC%"
+          if not "%RC%"=="0" (
             echo INFERENCE_FAILED
             exit /b 1
           )
@@ -297,7 +452,9 @@ jobs:
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
           set "PATH=%CD%\build\bin;%PATH%"
           build\bin\test-backend-ops.exe -b CPU
-          if errorlevel 1 (
+          set "RC=%ERRORLEVEL%"
+          echo "test-backend-ops exit=%RC%"
+          if not "%RC%"=="0" (
             echo BACKEND_OPS_FAILED
             exit /b 1
           )
