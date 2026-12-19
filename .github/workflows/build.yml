@@ -187,66 +187,7 @@ jobs:
           ls build/bin/ggml-sycl.dll
           ls build/bin/*.dll | head -30
 
-      - name: Smoke test - version / devices / help
-        working-directory: llama.cpp
-        shell: cmd
-        run: |
-          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
-          echo ==== llama-cli --version ====
-          build\bin\llama-cli.exe --version
-          if errorlevel 1 exit /b 1
-
-          echo ==== llama-ls-sycl-device ====
-          build\bin\llama-ls-sycl-device.exe
-          echo "llama-ls-sycl-device exit=%ERRORLEVEL% (0 devices is OK on CI runner)"
-
-          echo ==== llama-bench --help ====
-          build\bin\llama-bench.exe --help
-          if errorlevel 1 exit /b 1
-
-      - name: Smoke test - CPU inference (tiny GGUF)
-        working-directory: llama.cpp
-        shell: cmd
-        run: |
-          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
-
-          curl -L --retry 5 --retry-delay 5 -o test-model.gguf ^
-            "https://huggingface.co/mradermacher/llama2.c-stories15M-GGUF/resolve/main/llama2.c-stories15M.Q4_K_S.gguf"
-          if errorlevel 1 exit /b 1
-
-          dir test-model.gguf
-
-          echo ==== llama-cli CPU inference ====
-          build\bin\llama-cli.exe -m test-model.gguf -p "Once upon a time" -n 32 -no-cnv --seed 42 -ngl 0 --temp 0
-          if errorlevel 1 (
-            echo INFERENCE_FAILED
-            exit /b 1
-          )
-
-          echo ==== llama-cli SYCL attempt (may skip if no GPU) ====
-          build\bin\llama-cli.exe -m test-model.gguf -p "Once upon a time" -n 16 -no-cnv --seed 42 -ngl 99 --temp 0 || echo "SYCL path unavailable on runner (expected)"
-
-          echo INFERENCE_OK
-
-      - name: Unit test - test-backend-ops (CPU)
-        working-directory: llama.cpp
-        shell: cmd
-        run: |
-          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
-          build\bin\test-backend-ops.exe -b CPU
-          if errorlevel 1 (
-            echo BACKEND_OPS_FAILED
-            exit /b 1
-          )
-
-      - name: Unit test - test-backend-ops (SYCL, non-blocking)
-        working-directory: llama.cpp
-        shell: cmd
-        run: |
-          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
-          build\bin\test-backend-ops.exe -b SYCL0 || echo "SYCL backend-ops skipped/failed (no Intel GPU on runner)"
-
-      - name: Package binaries + oneAPI runtime DLLs
+      - name: Stage runtime DLLs next to exes
         working-directory: llama.cpp
         shell: bash
         run: |
@@ -303,7 +244,80 @@ jobs:
           copy_dll "$ROOT/tcm/latest/bin/libhwloc-15.dll"
           copy_dll "$ROOT/umf/latest/bin/umf.dll"
 
-          echo "==== final bin listing ===="
+          echo "==== staged bin listing ===="
+          ls -la "$BIN"
+
+      - name: Smoke test - version / devices / help
+        working-directory: llama.cpp
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          set "PATH=%CD%\build\bin;%PATH%"
+          echo ==== llama-cli --version ====
+          build\bin\llama-cli.exe --version
+          if errorlevel 1 exit /b 1
+
+          echo ==== llama-ls-sycl-device ====
+          build\bin\llama-ls-sycl-device.exe
+          echo "llama-ls-sycl-device exit=%ERRORLEVEL% (0 devices is OK on CI runner)"
+
+          echo ==== llama-bench --help ====
+          build\bin\llama-bench.exe --help
+          if errorlevel 1 exit /b 1
+
+      - name: Smoke test - CPU inference (tiny GGUF)
+        working-directory: llama.cpp
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          set "PATH=%CD%\build\bin;%PATH%"
+
+          curl -L --retry 5 --retry-delay 5 -o test-model.gguf ^
+            "https://huggingface.co/mradermacher/llama2.c-stories15M-GGUF/resolve/main/llama2.c-stories15M.Q4_K_S.gguf"
+          if errorlevel 1 exit /b 1
+
+          dir test-model.gguf
+
+          echo ==== llama-cli CPU inference ====
+          build\bin\llama-cli.exe -m test-model.gguf -p "Once upon a time" -n 32 -no-cnv --seed 42 -ngl 0 --temp 0
+          if errorlevel 1 (
+            echo INFERENCE_FAILED
+            exit /b 1
+          )
+
+          echo ==== llama-cli SYCL attempt (may skip if no GPU) ====
+          build\bin\llama-cli.exe -m test-model.gguf -p "Once upon a time" -n 16 -no-cnv --seed 42 -ngl 99 --temp 0 || echo "SYCL path unavailable on runner (expected)"
+
+          echo INFERENCE_OK
+
+      - name: Unit test - test-backend-ops (CPU)
+        working-directory: llama.cpp
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          set "PATH=%CD%\build\bin;%PATH%"
+          build\bin\test-backend-ops.exe -b CPU
+          if errorlevel 1 (
+            echo BACKEND_OPS_FAILED
+            exit /b 1
+          )
+
+      - name: Unit test - test-backend-ops (SYCL, non-blocking)
+        working-directory: llama.cpp
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          set "PATH=%CD%\build\bin;%PATH%"
+          build\bin\test-backend-ops.exe -b SYCL0 || echo "SYCL backend-ops skipped/failed (no Intel GPU on runner)"
+
+      - name: Package binaries + oneAPI runtime DLLs
+        working-directory: llama.cpp
+        shell: bash
+        run: |
+          set -e
+          BIN=build/bin
+
+          echo "==== final bin listing (runtime DLLs staged earlier) ===="
           ls -la "$BIN"
 
           # Write a short readme into the package
