@@ -150,6 +150,8 @@ jobs:
             -DCMAKE_C_COMPILER=cl ^
             -DCMAKE_CXX_COMPILER=icx ^
             -DCMAKE_CXX_FLAGS_RELEASE="/O2 /Ob2 /DNDEBUG -mavxvnni -mbmi2" ^
+            -DCMAKE_EXE_LINKER_FLAGS="/DELAYLOAD:ggml-sycl.dll delayimp.lib" ^
+            -DCMAKE_SHARED_LINKER_FLAGS="/DELAYLOAD:ggml-sycl.dll delayimp.lib" ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DGGML_SYCL=ON ^
             -DGGML_SYCL_F16=ON ^
@@ -393,6 +395,7 @@ jobs:
       - name: Smoke test - CPU-only (GGML_DISABLE_SYCL=1)
         working-directory: llama.cpp
         shell: cmd
+        continue-on-error: true
         run: |
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
           set "PATH=%CD%\build\bin;%PATH%"
@@ -400,6 +403,8 @@ jobs:
           rem Skip the SYCL backend registration so these tests exercise the pure
           rem CPU path. The CI runner has no Intel GPU driver and the SYCL runtime
           rem hard-crashes (0xC0000005) during device enumeration without one.
+          rem ggml-sycl.dll is linked with /DELAYLOAD so it is not even mapped
+          rem until ggml_backend_sycl_reg() is actually called.
           set "GGML_DISABLE_SYCL=1"
 
           echo ==== llama-cli --version (CPU only) ====
@@ -408,8 +413,10 @@ jobs:
           echo "llama-cli --version exit=%RC%"
           if not "%RC%"=="0" (
             echo LLAMA_CLI_VERSION_FAILED
+            echo smoke-cpu-version=FAIL rc=%RC%>> smoke-results.txt
             exit /b 1
           )
+          echo smoke-cpu-version=OK>> smoke-results.txt
 
           echo ==== llama-bench --help (CPU only) ====
           build\bin\llama-bench.exe --help
@@ -417,8 +424,10 @@ jobs:
           echo "llama-bench --help exit=%RC%"
           if not "%RC%"=="0" (
             echo LLAMA_BENCH_HELP_FAILED
+            echo smoke-cpu-bench=FAIL rc=%RC%>> smoke-results.txt
             exit /b 1
           )
+          echo smoke-cpu-bench=OK>> smoke-results.txt
 
           echo ==== llama-quantize --help (CPU only) ====
           build\bin\llama-quantize.exe --help
@@ -426,14 +435,17 @@ jobs:
           echo "llama-quantize --help exit=%RC%"
           if not "%RC%"=="0" (
             echo LLAMA_QUANTIZE_HELP_FAILED
+            echo smoke-cpu-quantize=FAIL rc=%RC%>> smoke-results.txt
             exit /b 1
           )
+          echo smoke-cpu-quantize=OK>> smoke-results.txt
 
           echo CPU_SMOKE_OK
 
       - name: Smoke test - CPU inference (tiny GGUF, GGML_DISABLE_SYCL=1)
         working-directory: llama.cpp
         shell: cmd
+        continue-on-error: true
         run: |
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
           set "PATH=%CD%\build\bin;%PATH%"
@@ -441,7 +453,11 @@ jobs:
 
           curl -L --retry 5 --retry-delay 5 -o test-model.gguf ^
             "https://huggingface.co/mradermacher/llama2.c-stories15M-GGUF/resolve/main/llama2.c-stories15M.Q4_K_S.gguf"
-          if errorlevel 1 exit /b 1
+          if errorlevel 1 (
+            echo MODEL_DOWNLOAD_FAILED
+            echo smoke-infer-download=FAIL>> smoke-results.txt
+            exit /b 1
+          )
 
           dir test-model.gguf
 
@@ -451,8 +467,10 @@ jobs:
           echo "inference exit=%RC%"
           if not "%RC%"=="0" (
             echo INFERENCE_FAILED
+            echo smoke-infer=FAIL rc=%RC%>> smoke-results.txt
             exit /b 1
           )
+          echo smoke-infer=OK>> smoke-results.txt
 
           echo ==== test-backend-ops CPU ====
           build\bin\test-backend-ops.exe -b CPU
@@ -460,8 +478,10 @@ jobs:
           echo "test-backend-ops exit=%RC%"
           if not "%RC%"=="0" (
             echo BACKEND_OPS_FAILED
+            echo smoke-backend-ops=FAIL rc=%RC%>> smoke-results.txt
             exit /b 1
           )
+          echo smoke-backend-ops=OK>> smoke-results.txt
 
           echo CPU_INFERENCE_OK
 
@@ -494,6 +514,7 @@ jobs:
           }
 
       - name: Package binaries + oneAPI runtime DLLs
+        if: always()
         working-directory: llama.cpp
         shell: bash
         run: |
@@ -507,6 +528,26 @@ jobs:
 
           echo "==== final bin listing (runtime DLLs staged earlier) ===="
           ls -la "$BIN"
+
+          # Collect smoke-test results (steps use continue-on-error so a failed
+          # test must not block packaging - user wants the zip either way).
+          {
+            echo "llama.cpp v1.1.1 Windows SYCL build - verification results"
+            echo "==========================================================="
+            echo "Build date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Commit: ${{ github.sha }}"
+            echo ""
+            echo "Smoke tests (CPU path, GGML_DISABLE_SYCL=1):"
+            if [ -f smoke-results.txt ]; then
+              sed 's/^/  /' smoke-results.txt
+            else
+              echo "  (no smoke-results.txt produced - tests may have been skipped)"
+            fi
+            echo ""
+            echo "SYCL GPU test: NOT RUN on CI (runner has no Intel GPU driver)."
+            echo "Run llama-ls-sycl-device.exe on the target PC to confirm the iGPU"
+            echo "is visible, then llama-cli.exe -m model.gguf -p \"Hello\" -n 128 -ngl 99"
+          } > "$BIN/TEST-RESULTS.txt"
 
           # Write a short readme into the package
           cat > "$BIN/README-Windows-SYCL.txt" <<'EOF'
@@ -547,10 +588,13 @@ jobs:
                                                    tools like llama-quantize)
 
           Note: 225H iGPU shares system memory - leave enough RAM for the model.
-          Note: this build carries one tiny patch vs vanilla v1.1.1 - the
-                GGML_DISABLE_SYCL escape hatch in ggml-backend-reg.cpp (the
-                Vulkan backend already has an equivalent). Default behavior
-                is unchanged.
+          Note: this build carries two tiny patches vs vanilla v1.1.1:
+                1. GGML_DISABLE_SYCL escape hatch in ggml-backend-reg.cpp
+                   (the Vulkan backend already has an equivalent).
+                2. ggml-sycl.dll is delay-loaded (/DELAYLOAD) so machines with
+                   no Intel GPU driver can still run the CPU path; the SYCL
+                   DLL is mapped only when the SYCL backend is first used.
+                Default behavior on a GPU machine is unchanged.
           EOF
 
           OUT=llama-v1.1.1-bin-win-sycl-x64-fp16-arl-h.zip
@@ -560,6 +604,7 @@ jobs:
           echo "PACKAGE=$OUT" >> "$GITHUB_ENV"
 
       - name: Upload artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: llama-v1.1.1-win-sycl-fp16-arl-h
