@@ -33,6 +33,13 @@ jobs:
           ref: v1.1.1
           path: llama.cpp
 
+      - name: Patch GGML_DISABLE_SYCL escape hatch
+        working-directory: llama.cpp
+        shell: bash
+        run: |
+          python3 "${{ github.workspace }}/patch-disable-sycl.py" ggml/src/ggml-backend-reg.cpp
+          grep -n -A 7 "GGML_DISABLE_SYCL" ggml/src/ggml-backend-reg.cpp | head -12
+
       - name: Install oneAPI Deep Learning Essentials
         working-directory: llama.cpp
         shell: cmd
@@ -383,21 +390,17 @@ jobs:
           ls "$BIN"/*.dll | wc -l
           du -sh "$BIN"
 
-      - name: Smoke test - CPU-only (ggml-sycl hidden)
+      - name: Smoke test - CPU-only (GGML_DISABLE_SYCL=1)
         working-directory: llama.cpp
         shell: cmd
         run: |
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
           set "PATH=%CD%\build\bin;%PATH%"
 
-          rem Hide the SYCL backend so these tests exercise the pure CPU path.
-          rem The CI runner has no Intel GPU driver, and the SYCL runtime
+          rem Skip the SYCL backend registration so these tests exercise the pure
+          rem CPU path. The CI runner has no Intel GPU driver and the SYCL runtime
           rem hard-crashes (0xC0000005) during device enumeration without one.
-          move build\bin\ggml-sycl.dll build\bin\ggml-sycl.dll.hidden
-          if errorlevel 1 (
-            echo HIDE_SYCL_FAILED
-            exit /b 1
-          )
+          set "GGML_DISABLE_SYCL=1"
 
           echo ==== llama-cli --version (CPU only) ====
           build\bin\llama-cli.exe --version
@@ -428,17 +431,13 @@ jobs:
 
           echo CPU_SMOKE_OK
 
-      - name: Smoke test - CPU inference (tiny GGUF, ggml-sycl hidden)
+      - name: Smoke test - CPU inference (tiny GGUF, GGML_DISABLE_SYCL=1)
         working-directory: llama.cpp
         shell: cmd
         run: |
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
           set "PATH=%CD%\build\bin;%PATH%"
-
-          if not exist build\bin\ggml-sycl.dll.hidden (
-            echo ERROR: ggml-sycl.dll.hidden missing - CPU smoke test must run first
-            exit /b 1
-          )
+          set "GGML_DISABLE_SYCL=1"
 
           curl -L --retry 5 --retry-delay 5 -o test-model.gguf ^
             "https://huggingface.co/mradermacher/llama2.c-stories15M-GGUF/resolve/main/llama2.c-stories15M.Q4_K_S.gguf"
@@ -471,11 +470,11 @@ jobs:
         shell: pwsh
         continue-on-error: true
         run: |
-          # Restore the SYCL backend and probe it. A crash here is EXPECTED on a
-          # runner without an Intel GPU driver; we capture the faulting module
-          # from the Windows Application event log so we can tell an
-          # expected no-driver crash from a real defect in our build.
-          Move-Item -Force build/bin/ggml-sycl.dll.hidden build/bin/ggml-sycl.dll -ErrorAction SilentlyContinue
+          # Probe the SYCL path WITHOUT the escape hatch. A crash here is EXPECTED
+          # on a runner without an Intel GPU driver; we capture the faulting module
+          # from the Windows Application event log so we can tell an expected
+          # no-driver crash from a real defect in our build.
+          $env:GGML_DISABLE_SYCL = $null
           $env:PATH = "$PWD\build\bin;$env:PATH"
 
           Write-Host "==== llama-cli --version (with SYCL backend) ===="
@@ -488,14 +487,11 @@ jobs:
               Select-Object -First 3 |
               ForEach-Object {
                 Write-Host "----"
-                $_.Message -split "`n" | Select-Object -First 20 | ForEach-Object { Write-Host $_ }
+                $_.Message -split "`n" | Select-Object -First 25 | ForEach-Object { Write-Host $_ }
               }
           } catch {
             Write-Host "no recent Application Error events: $_"
           }
-
-          Write-Host "==== restore state: ggml-sycl.dll present? ===="
-          Test-Path build/bin/ggml-sycl.dll
 
       - name: Package binaries + oneAPI runtime DLLs
         working-directory: llama.cpp
@@ -504,11 +500,6 @@ jobs:
           set -e
           BIN=build/bin
 
-          # Ensure the SYCL backend is present (restore from the CPU-test hide)
-          if [ -f "$BIN/ggml-sycl.dll.hidden" ] && [ ! -f "$BIN/ggml-sycl.dll" ]; then
-            mv "$BIN/ggml-sycl.dll.hidden" "$BIN/ggml-sycl.dll"
-          fi
-          rm -f "$BIN/ggml-sycl.dll.hidden"
           if [ ! -f "$BIN/ggml-sycl.dll" ]; then
             echo "ERROR: ggml-sycl.dll missing from package"
             exit 1
@@ -551,8 +542,15 @@ jobs:
             ONEAPI_DEVICE_SELECTOR=level_zero:0    pick GPU 0
             ZES_ENABLE_SYSMAN=1                    better free-VRAM reporting
             GGML_SYCL_ENABLE_FLASH_ATTN=1          default on
+            GGML_DISABLE_SYCL=1                    skip the SYCL backend entirely
+                                                   (CPU-only mode; also useful for
+                                                   tools like llama-quantize)
 
           Note: 225H iGPU shares system memory - leave enough RAM for the model.
+          Note: this build carries one tiny patch vs vanilla v1.1.1 - the
+                GGML_DISABLE_SYCL escape hatch in ggml-backend-reg.cpp (the
+                Vulkan backend already has an equivalent). Default behavior
+                is unchanged.
           EOF
 
           OUT=llama-v1.1.1-bin-win-sycl-x64-fp16-arl-h.zip
